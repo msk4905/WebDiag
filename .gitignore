@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+/build/
+/dist/
+/verification*/
+/baseline.json
+/current.json
+/handoff.txt
+/handoff.zip
+/watch-run/
+/diagnose-run/
+/case-*/
