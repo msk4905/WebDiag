@@ -1,12 +1,14 @@
-# v1.0.0 검증 기록
+# WebDiag v1.1.0 검증 기록
+
+2026-12-11 Windows에서 새 소스와 Windows x64 EXE를 각각 실행했습니다.
 
 | 검사 | 관측 결과 |
 | --- | --- |
-| Python 자동 검사 | 38건 통과. 단계별 실패, 대상 IP 차이, TCP 오류 분류, 인증서 검증 오류, 인계 보고서와 사건 기록을 확인했습니다. |
-| Windows 루프백 HTTP | 같은 URL에서 정상 → 서버 중단 → 복구를 재현했습니다. WebDiag는 HTTP 200 → TCP 연결 거부 → HTTP 200을 기록했습니다. `Test-NetConnection`은 True → False → True, `curl.exe` 종료 코드는 0 → 7 → 0이었습니다. |
-| 로컬 게이트웨이와 백엔드 | 백엔드 중단·복구 동안 게이트웨이 TCP 연결은 성립했고 HTTP가 200 → 502 → 502 → 200으로 바뀌었습니다. 장애 시점의 업스트림 시간 초과를 게이트웨이 로그에서 확인했습니다. |
-| 최종 EXE의 사건 인계 | 게이트웨이 실측 표본으로 처음 달라진 HTTP 단계와 복구를 표시했습니다. 복구 뒤의 직접·고정 IP·프록시 대조와 조치 기록을 인계 자료에 연결했습니다. |
-| HTTPS 직접 연결 | 개발 후보 EXE를 별도 Windows PC에서 실행해 TLS 1.3 인증서 검증, HTTP 200, JSON 저장을 확인했습니다. |
-| 배포 ZIP의 HTTPS 직접 연결 | 2026-12-03 23:29 KST에 Windows x64 ZIP에서 꺼낸 v1.0.0 EXE로 `https://www.microsoft.com/`을 검사했습니다. TCP 연결, TLS 1.3 인증서 검증, HTTP 200과 JSON 저장을 확인했습니다. |
+| Python 자동 검사 | 56건 통과. 이름 해석·TCP·TLS 오류 분류, 후속 검사 기록, IPv4·IPv6 조건 대조, 이전 결과 읽기와 공유 보고서의 URL 쿼리 제외를 확인했습니다. |
+| Windows x64 EXE | Python 실행 경로를 제외한 환경에서 로컬 HTTPS 인증서 검증, HTTP 200, Windows 환경 수집, 지정 IP 재검사, TXT·ZIP 일치와 사건 인계 ZIP 생성을 확인했습니다. 임시 인증서는 테스트 프로세스에서만 신뢰했습니다. |
+| 로컬 HTTPS 주소 계열 대조 | 같은 URL에서 IPv4는 HTTP 200, IPv6는 HTTP 503을 반환했습니다. 두 계열 모두 TLS 검증이 성공했고 IPv6의 실패 관측 단계는 HTTP였습니다. |
+| 로컬 HTTPS 장애·복구 | 예정된 검사에서 `200 → 502 → 502 → 200 → 200`을 기록했습니다. 장애 확정 때 502를 후속 검사로 한 번 더 관측했고, 두 번째 연속 200에서 복구를 확정했습니다. 타임라인 재생성 및 사건 ZIP 생성을 확인했습니다. |
+| 외부 HTTPS | 2026-12-12 17:09 KST에 배포 ZIP에서 꺼낸 EXE를 일반 Windows PowerShell에서 실행했습니다. `https://www.microsoft.com/`의 이름 해석과 TCP 연결, TLS 1.3 인증서 검증, HTTP 200, JSON 저장을 확인했습니다. 실측에 사용한 EXE와 배포 ZIP의 EXE는 SHA-256이 일치했습니다. |
+| 두 네트워크 비교 | 실제 네트워크 전환은 이번 검증에서 미실행입니다. |
 
-[사건 인계 예시](example-case-handoff.txt) · [사용법](README.md)
+[사용법](README.md) · [모의 인계 예시](example-handoff.txt) · [로컬 사건 인계 예시](example-case-handoff.txt)

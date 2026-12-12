@@ -46,21 +46,12 @@ if ($BuiltExe) {
         '--only-binary=:all:', '--no-input', '--retries', '1', '--timeout', '15', 'PyInstaller==6.22.3')
     $staging = Join-Path $work 'dist'
     New-Item -ItemType Directory -Path $work | Out-Null
-    $buildPath = $env:PATH
-    $buildModulePath = $env:PYTHONPATH
-    $buildPythonHome = $env:PYTHONHOME
     Push-Location -LiteralPath $root
     try {
-        $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
-        $env:PYTHONPATH = $null
-        $env:PYTHONHOME = $null
         Invoke-Checked -Program $buildPython -Arguments @('-B', '-m', 'PyInstaller', '--noconfirm', '--onefile', '--console', '--noupx',
             '--name', 'WebDiag', '--specpath', $work, '--workpath', (Join-Path $work 'work'), '--distpath', $staging, $source)
     } finally {
         Pop-Location
-        $env:PATH = $buildPath
-        $env:PYTHONPATH = $buildModulePath
-        $env:PYTHONHOME = $buildPythonHome
     }
     $stagedExe = Join-Path $staging 'WebDiag.exe'
 }

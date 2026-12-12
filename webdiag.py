@@ -8,6 +8,7 @@ import errno
 import http.client
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -20,12 +21,16 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
-VERSION = "1.0.0"
-RESULT_VERSIONS = ("0.2", "0.9.0", "1.0", "1.1", "1.1.0", VERSION)
+VERSION = "1.1.0"
+RESULT_VERSIONS = ("0.2", "0.9.0", "1.0", "1.1", "1.0.0", "1.0.1", VERSION)
+DEFAULT_TIMEOUT = 4
 STAGES = ("resolution", "tcp", "tls", "http")
 STAGE_NAMES = dict(zip(STAGES, ("이름 해석", "TCP", "TLS", "HTTP")))
+ADDRESS_FAMILIES = {"ipv4": socket.AF_INET, "ipv6": socket.AF_INET6}
+TIMING_NAMES = {**STAGE_NAMES, "proxy": "CONNECT", "total": "전체"}
 STATUS = {
     "resolved": "해석 성공", "literal": "IP 주소 직접 입력", "resolution_error": "해석 실패",
+    "family_unavailable": "해당 주소 계열 없음",
     "connected": "연결 성공", "failed": "연결 실패", "refused": "연결 거부",
     "timeout": "시간 초과", "permission_denied": "권한 오류", "socket_error": "소켓 오류",
     "verified": "인증서 검증 성공", "certificate_error": "인증서 검증 실패",
@@ -300,13 +305,31 @@ def parse_proxy(url):
     return target
 
 
-def check(url, label, timeout=4, include_context=False, connect_ip=None, proxy=None):
+def socket_timeout(value):
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("--timeout은 0보다 큰 유한한 초 단위 값이어야 합니다.")
+    return seconds
+
+
+def add_timeout_option(parser):
+    parser.add_argument("--timeout", type=socket_timeout, default=DEFAULT_TIMEOUT,
+                        help="TCP 주소별 연결 및 소켓 입출력 제한(초)")
+
+
+def check(url, label, timeout=DEFAULT_TIMEOUT, include_context=False, connect_ip=None, proxy=None, *, address_family=None):
     target = parse_url(url)
+    timeout = socket_timeout(timeout)
+    if address_family is not None and (address_family not in ADDRESS_FAMILIES or connect_ip is not None or proxy is not None):
+        raise ValueError("주소 계열 제한은 IPv4 또는 IPv6 직접 연결 검사에만 적용할 수 있습니다.")
     if connect_ip is not None:
         connect_ip = absolute_ip(connect_ip)
         if not connect_ip:
             raise ValueError("--connect-ip에는 IPv4 또는 IPv6 주소를 입력하세요.")
     result = new_result(url, label, target, connect_ip)
+    result["timeout_seconds"] = timeout
+    if address_family is not None:
+        result["address_family"] = address_family
     if proxy is not None:
         if connect_ip is not None:
             raise ValueError("프록시와 지정 IP 연결은 각각 실행하세요.")
@@ -335,7 +358,11 @@ def probe_connection(result, target, timeout, proxy):
         except socket.gaierror as exc:
             resolution.update(status="resolution_error", **error_details(exc))
         else:
-            resolution.update(status="literal" if absolute_ip(endpoint.host) else "resolved",
+            selected_family = ADDRESS_FAMILIES.get(result.get("address_family"))
+            if selected_family is not None:
+                addresses = [(family, address) for family, address in addresses if family == selected_family]
+            status = "literal" if absolute_ip(endpoint.host) else "resolved"
+            resolution.update(status=status if addresses else "family_unavailable",
                               ips=list(dict.fromkeys(endpoint_ip(address) for _, address in addresses)))
     if not addresses and result["connect_ip"] is None:
         return
@@ -351,6 +378,10 @@ def probe_connection(result, target, timeout, proxy):
         tcp.update(status="connected" if connection else "failed", attempts=attempts)
     if connection is None:
         return
+    probe_http(result, target, connection, proxy)
+
+
+def probe_http(result, target, connection, proxy):
     with ExitStack() as sockets:
         sockets.enter_context(connection)
         if proxy is not None and target.scheme == "https":
@@ -414,7 +445,20 @@ def stage_signature(result, stage):
     return status, observation.get("status_code")
 
 
-def next_checks(baseline, current, difference):
+def dns_retry_observed(result):
+    dns = result.get("follow_up", {}).get("dns") or {}
+    return any(record["ips"] for record in dns.get("records", []))
+
+
+def updated_tcp_attempts(result):
+    initial = result["tcp"]["attempts"]
+    retries = result.get("follow_up", {}).get("tcp", [])
+    if not retries:
+        return initial
+    return list({(item["ip"], item["port"]): item for item in (*initial, *retries)}.values())
+
+
+def next_checks(baseline, current, difference, expected_http=None):
     tests = current["tcp"]["attempts"]
     old_tests = baseline["tcp"]["attempts"]
     tested_ips = {item["ip"] for item in tests}
@@ -428,13 +472,14 @@ def next_checks(baseline, current, difference):
         checks.append("망별 이름 해석 결과와 연결 순서가 의도된 값인지 먼저 확인하세요. "
                       "양쪽 환경에서 같은 URL에 --connect-ip <같은-IP>를 지정해 다시 검사하세요. "
                       "HTTP Host와 HTTPS 인증서 검증에 쓰는 호스트명은 유지됩니다.")
-    if current["resolution"]["status"] == "resolution_error":
+    if current["resolution"]["status"] == "resolution_error" and not dns_retry_observed(current):
         checks.append("URL 호스트명, Windows DNS 캐시·hosts, 활성 인터페이스의 DNS 설정을 "
                       "확인하고 Resolve-DnsName으로 응답을 확인하세요.")
-    if tcp_status == "failed":
-        statuses = {item["status"] for item in tests}
+    attempts = updated_tcp_attempts(current)
+    if tcp_status == "failed" and (not attempts or any(item["status"] != "connected" for item in attempts)):
+        statuses = {item["status"] for item in attempts}
         if "timeout" in statuses:
-            matched = any(item["status"] == "timeout" and item["ip"] == old_peer for item in tests)
+            matched = any(item["status"] == "timeout" and item["ip"] == old_peer for item in attempts)
             prefix = "기준 환경에서 연결된 같은 IP가 현재 시간 초과됐습니다. " if matched else ""
             checks.append(prefix + "대상 IP·포트까지의 경로, 방화벽·ACL 등 필터링 정책, "
                           "대상 서비스 상태를 확인하세요.")
@@ -454,9 +499,9 @@ def next_checks(baseline, current, difference):
         checks.append("대상 서비스의 TLS 설정과 핸드셰이크 로그를 확인하세요.")
     if current["http"]["status"] in ("http_error", "timeout"):
         checks.append("같은 URL과 대상 IP에서 curl.exe로 응답 헤더를 대조하고 서비스 응답 로그를 확인하세요.")
-    if http_code == 502:
+    if http_code == 502 and http_code not in (expected_http or ()):
         checks.append("프록시·게이트웨이 로그와 업스트림 서비스 상태를 확인하세요.")
-    elif http_code is not None and http_code >= 400:
+    elif http_code is not None and http_code >= 400 and http_code not in (expected_http or ()):
         checks.append("응답을 생성한 웹 서비스의 요청 처리 상태와 로그를 확인하세요.")
     if not checks and difference is not None and baseline["http"]["status"] != "response" and http_code is not None:
         checks.append("이전 실패 시각의 대상 서비스 및 네트워크 기록을 확인하고 동일 조건에서 복구 상태를 재확인하세요.")
@@ -466,6 +511,176 @@ def next_checks(baseline, current, difference):
     if not checks:
         checks.append("브라우저에서 증상이 지속되면 브라우저의 프록시와 이름 해석 설정을 직접 연결 결과와 대조하세요.")
     return checks
+
+
+TCP_RECOMMENDATIONS = {
+    "refused": ("TCP 연결 거부", "서버에서 대상 포트의 수신 대기와 바인딩을 확인하세요.",
+                "리스너가 중지됐거나 바인딩이 잘못된 것으로 확인되면 서비스 설정에 따라 복구하세요."),
+    "timeout": ("TCP 연결 시간 초과", "같은 IP와 포트에서 출발지·경로와 방화벽 로그를 대조하세요.",
+                "차단 규칙이나 잘못된 경로가 확인되면 담당자에게 필요한 정책 또는 경로 수정을 요청하세요."),
+    "permission_denied": ("TCP 연결 권한 오류", "클라이언트의 방화벽·실행 환경에서 해당 연결이 차단됐는지 확인하세요.",
+                          "차단이 확인되면 담당자와 승인된 실행 환경 또는 예외 정책을 확인하세요."),
+    "socket_error": ("TCP 소켓 오류", "같은 IP와 포트에서 연결을 재검사하고 소켓 오류 코드를 대조하세요.",
+                     "오류 코드가 가리키는 인터페이스나 실행 환경을 점검한 뒤 다시 검사하세요."),
+}
+
+HTTP_RECOMMENDATIONS = {
+    401: ("인증이 필요한 엔드포인트인지 응답과 서비스의 인증 설정을 대조하세요.",
+          "인증이나 세션이 필요한 것으로 확인되면 정상 인증 흐름에서 다시 요청하세요."),
+    403: ("요청 시각에 접근 정책 및 권한 로그를 확인하세요.",
+          "권한 누락이 확인되면 허용 범위에 맞게 대상 계정이나 정책을 수정하세요."),
+    404: ("URL 경로와 서비스 배포 경로 및 게이트웨이 라우트를 대조하세요.",
+          "경로나 라우트 불일치가 확인되면 올바른 주소 또는 경로 설정을 적용하세요."),
+    407: ("프록시 인증 요구와 실제 적용된 프록시 설정을 확인하세요.",
+          "인증이 필요한 경우 조직에서 승인한 프록시 클라이언트 설정으로 재검사하세요."),
+    429: ("요청 제한 정책, 응답의 Retry-After 값과 로그를 확인하세요.",
+          "요청 제한이 확인되면 지정된 대기 시간에 맞춰 검사 간격을 늘리세요."),
+    502: ("동일 시각의 프록시·게이트웨이 로그와 업스트림 서비스 상태를 대조하세요.",
+          "업스트림 중단이나 잘못된 연결 주소가 확인되면 해당 서비스 또는 라우트를 복구하세요."),
+    503: ("배포·점검 상태와 로드밸런서의 정상 대상 수를 확인하세요.",
+          "정상 대상이 부족한 경우 해당 서비스의 상태와 준비 상태 검사를 복구하세요."),
+    504: ("게이트웨이와 업스트림 사이의 응답 시간·시간 초과 로그를 대조하세요.",
+          "병목이 확인되면 해당 업스트림이나 네트워크 구간을 점검하세요."),
+}
+
+
+def recommendations(result, outcome=None):
+    target = parse_url(result["url"])
+    advice = []
+
+    def add(stage, observation, verify, action, command=None):
+        advice.append({"stage": stage, "observation": observation, "verify": verify, "action": action,
+                       **({"command": command} if command else {})})
+
+    resolution = result["resolution"]
+    proxy = result.get("proxy", {})
+    follow_up = result.get("follow_up", {})
+    tcp_retry = follow_up.get("tcp", [])
+    if dns_retry_observed(result):
+        add("resolution", "초기 이름 해석 실패 · DNS 재조회에서 주소 관측",
+            "같은 PC에서 원래 URL을 다시 검사해 시스템 이름 해석 결과와 DNS 단독 조회 결과를 대조하세요.",
+            "차이가 반복되면 Windows 이름 해석 캐시·hosts·활성 인터페이스 설정을 확인하세요.")
+    elif resolution["status"] == "resolution_error":
+        endpoint = parse_proxy(proxy["endpoint"]) if proxy.get("endpoint") else target
+        command = None if absolute_ip(endpoint.host) else f"Resolve-DnsName -Name '{endpoint.host}' -DnsOnly"
+        add("resolution", "이름 해석 실패",
+            "같은 PC에서 대상 이름을 DNS로 조회하고 활성 인터페이스의 DNS 설정을 대조하세요.",
+            "호스트명이나 DNS 설정의 불일치가 확인되면 올바른 값을 적용한 뒤 재검사하세요.",
+            command)
+
+    tcp = result["tcp"]
+    recovery = follow_up.get("recovery")
+    if recovery:
+        outcome_retry = recovery["outcome"]
+        if outcome_retry["healthy"]:
+            add("http", "후속 웹 응답이 정상 기준 충족",
+                "같은 URL과 연결 조건에서 정상 응답이 지속되는지 확인하세요.",
+                "반복 검사의 복구 기준도 충족하면 장애 기록을 종료하세요.")
+        else:
+            code = recovery["http_status_code"]
+            verify, action = HTTP_RECOMMENDATIONS.get(code, (
+                "후속 검사에서 실패한 단계의 서비스 및 중간 장비 로그를 같은 시각으로 대조하세요.",
+                "검증이 실패한 구간에서 확인된 원인을 조치하세요."))
+            add(outcome_retry["stage"], f"후속 웹 검사 · {outcome_retry['reason']}",
+                verify, action)
+    elif any(item["status"] == "connected" for item in tcp_retry):
+        add("tcp", "후속 TCP 연결 성공",
+            "같은 URL과 연결 조건으로 전체 검사를 한 번 더 실행하세요.",
+            "HTTPS라면 TLS까지 확인하고 HTTP 응답이 정상 기준을 충족할 때 복구로 기록하세요.")
+    if tcp["status"] == "failed" or tcp_retry:
+        attempts = updated_tcp_attempts(result) or [{"status": "socket_error"}]
+        attempts = [item for item in attempts if item["status"] != "connected"]
+        for state in dict.fromkeys(attempt["status"] for attempt in attempts):
+            matches = [item for item in attempts if item["status"] == state]
+            first = matches[0]
+            title, verify, action = TCP_RECOMMENDATIONS.get(state, TCP_RECOMMENDATIONS["socket_error"])
+            ip = absolute_ip(first["ip"]) if "ip" in first else None
+            port = first.get("port")
+            command = None
+            if (ip and all(char in "0123456789abcdefABCDEF:.%" for char in ip)
+                    and type(port) is int and 1 <= port <= 65535):
+                command = f"Test-NetConnection -ComputerName '{ip}' -Port {port} -InformationLevel Detailed"
+                title += f" · {endpoint_text(ip, port)}"
+                if len(matches) > 1:
+                    title += f" 외 {len(matches) - 1}건"
+                    verify += " 나머지 시도 주소에도 같은 검사를 적용하세요."
+            add("tcp", title, verify, action, command)
+
+    if recovery and recovery["outcome"]["healthy"]:
+        return advice
+
+    tunnel = proxy.get("tunnel", {})
+    if tunnel.get("status") in ("rejected", "timeout", "failed"):
+        code = tunnel.get("status_code")
+        verify, action = HTTP_RECOMMENDATIONS.get(code, (
+            "프록시 로그에서 대상 호스트의 CONNECT 허용 여부와 목적지 연결 상태를 확인하세요.",
+            "로그에서 확인된 CONNECT 정책 또는 프록시와 목적지 사이의 연결을 점검하세요."))
+        detail = f"HTTP {code}" if type(code) is int else {"timeout": "시간 초과", "failed": "입출력 오류", "rejected": "거부"}[tunnel["status"]]
+        add("proxy", f"프록시 CONNECT 실패 · {detail}", verify, action)
+
+    tls = result["tls"]
+    if tls["status"] == "certificate_error":
+        code = tls.get("verify_code")
+        add("tls", f"TLS 인증서 검증 실패{f' · 코드 {code}' if type(code) is int else ''}",
+            "클라이언트 시각과 서버 인증서의 호스트명·유효기간·신뢰 체인을 확인하세요.",
+            "시각, 인증서 또는 체인의 불일치가 확인되면 담당자가 해당 항목을 수정한 뒤 재검사하세요.", "Get-Date")
+    elif tls["status"] in ("tls_error", "timeout"):
+        add("tls", stage_text(result, "tls"), "대상 서비스나 중간 장비에서 같은 시각의 TLS 핸드셰이크 로그를 확인하세요.",
+            "프로토콜 설정이나 중간 장비 정책의 불일치가 확인되면 승인된 설정으로 조정하세요.")
+
+    http = result["http"]
+    code = http.get("status_code")
+    if http["status"] in ("http_error", "timeout"):
+        add("http", stage_text(result, "http"), "같은 URL과 연결 조건에서 응답 헤더를 다시 확인하고 서비스 로그를 대조하세요.",
+            "응답 생성 실패나 지연 구간이 확인되면 해당 서비스 또는 게이트웨이에서 조치하세요.")
+    if outcome and "latency" in outcome:
+        stage = outcome["stage"]
+        elapsed = outcome["latency"]["observed_ms"]
+        add(stage, outcome["reason"],
+            f"같은 연결 조건에서 {TIMING_NAMES[stage]} 구간의 소요 시간을 다시 측정하세요.",
+            "반복해서 지연되는 구간이 확인되면 해당 시각의 경로 또는 서비스 로그와 대조해 병목을 점검하세요."
+            if elapsed is not None else "단계별 소요 시간을 기록하는 검사로 표본을 다시 수집하세요.")
+    elif code is not None and (not outcome["healthy"] if outcome else not 200 <= code < 400):
+        verify, action = HTTP_RECOMMENDATIONS.get(code, (
+            "HTTP 상태를 서비스의 정상 응답 기준 및 해당 요청 시각의 로그와 대조하세요.",
+            "문제가 발생한 요청 경로나 서비스에서 확인된 원인을 조치하세요."))
+        add("http", f"HTTP {code} · 정상 응답 기준 미충족", verify, action)
+    return advice
+
+
+def follow_up_lines(observed):
+    yield f"확인 시각  {observed['checked_at']}"
+    dns = observed.get("dns")
+    if dns:
+        yield f"DNS 단독 조회  {dns['host']}"
+        if dns["status"] == "error":
+            yield "  조회 실행 결과를 얻지 못했습니다."
+        dns_status = {"no_address": "응답 주소 없음", "query_error": "조회 실패"}
+        for record in dns["records"]:
+            detail = ", ".join(record["ips"]) or dns_status.get(record["status"], "응답 주소 없음")
+            yield f"  {record['type']}  {detail}"
+    for item in observed["tcp"]:
+        code = f" (코드 {item['code']})" if item.get("code") is not None else ""
+        yield f"TCP 연결 확인  {endpoint_text(item['ip'], item['port'])} · {STATUS[item['status']]}{code}"
+    recovery = observed.get("recovery")
+    if recovery:
+        peer = endpoint_text(recovery["ip"], recovery["port"])
+        tls = STATUS[recovery["tls_status"]]
+        code = recovery["http_status_code"]
+        http = f"HTTP {code}" if code is not None else STATUS[recovery["http_status"]]
+        assessment = "정상 기준 충족" if recovery["outcome"]["healthy"] else recovery["outcome"]["reason"]
+        yield f"같은 주소의 웹 재검사  {peer} · TLS {tls} · HTTP 결과 {http} · {assessment}"
+    if observed["omitted_tcp_endpoints"]:
+        yield f"  추가 확인 범위를 벗어난 주소·포트 {observed['omitted_tcp_endpoints']}건"
+
+
+def recommendation_lines(advice):
+    for number, item in enumerate(advice, 1):
+        yield f"{number}. {item['observation']}"
+        yield f"   확인  {item['verify']}"
+        if "command" in item:
+            yield f"   명령  {item['command']}"
+        yield f"   확인 후 조치  {item['action']}"
 
 
 def stage_text(result, stage):
@@ -577,7 +792,28 @@ def first_difference(baseline, current):
                  if stage_signature(baseline, stage) != stage_signature(current, stage)), None)
 
 
-def make_report(baseline, current, simulated=False):
+def timing_changes(baseline, current):
+    measures = []
+    for result in (baseline, current):
+        row = {stage: result[stage].get("duration_ms") for stage in STAGES}
+        row["proxy"] = result.get("proxy", {}).get("tunnel", {}).get("duration_ms")
+        row["total"] = result.get("duration_ms")
+        measures.append(row)
+    before, after = measures
+    return {stage: {"before_ms": before[stage], "after_ms": after[stage],
+                    "delta_ms": round(after[stage] - before[stage], 3)
+                    if before[stage] is not None and after[stage] is not None else None}
+            for stage in TIMING_NAMES if before[stage] is not None or after[stage] is not None}
+
+
+def timing_rows(changes):
+    for stage, times in changes.items():
+        before, after, delta = (times[name] for name in ("before_ms", "after_ms", "delta_ms"))
+        yield (TIMING_NAMES[stage], str(before) if before is not None else "—",
+               str(after) if after is not None else "—", f"{delta:+g}" if delta is not None else "—")
+
+
+def make_report(baseline, current, simulated=False, *, advice=None, expected_http=None):
     target = parse_url(baseline["url"])
     if target != parse_url(current["url"]):
         raise ValueError("같은 URL에서 저장한 두 결과를 지정하세요. 쿼리도 일치해야 합니다.")
@@ -589,12 +825,10 @@ def make_report(baseline, current, simulated=False):
                   "단계별 결과  기준 → 현재"])
     for stage in STAGES:
         lines.append(f"  {STAGE_NAMES[stage]}  {stage_text(baseline, stage)} → {stage_text(current, stage)}")
-    timings = [(STAGE_NAMES[stage], baseline[stage].get("duration_ms"), current[stage].get("duration_ms"))
-               for stage in STAGES]
-    if any(before is not None or after is not None for _, before, after in timings):
+    timings = timing_changes(baseline, current)
+    if timings:
         lines.extend(["", "단계별 소요 시간  기준 → 현재 (ms)"])
-        lines.extend(f"  {name}  {before if before is not None else '—'} → {after if after is not None else '—'}"
-                     for name, before, after in timings)
+        lines.extend(f"  {name}  {before} → {after}  ({delta})" for name, before, after, delta in timing_rows(timings))
     if difference:
         lines.append(f"\n처음 관측된 차이  {STAGE_NAMES[difference]}")
         lines.append(f"  {difference_text(baseline, difference)} → {difference_text(current, difference)}")
@@ -605,7 +839,12 @@ def make_report(baseline, current, simulated=False):
     if changes:
         lines.extend(["", "Windows 설정 변화  기준 → 현재", *(f"  {change}" for change in changes)])
     lines.extend(["", "다음 점검"])
-    lines.extend(f"  {index}. {step}" for index, step in enumerate(next_checks(baseline, current, difference), 1))
+    lines.extend(f"  {index}. {step}" for index, step in enumerate(next_checks(baseline, current, difference, expected_http), 1))
+    if current.get("follow_up"):
+        lines.extend(["", "후속 확인 관측", *follow_up_lines(current["follow_up"])])
+    advice = recommendations(current) if advice is None else advice
+    if advice:
+        lines.extend(["", "관측 근거와 조치 제안", *recommendation_lines(advice)])
     return "\n".join(lines) + "\n"
 
 
@@ -620,7 +859,7 @@ def save_json(path, result):
     path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def save_bundle(path, report, baseline, current):
+def save_bundle(path, report, baseline, current, *, advice=None, incident_follow_up=None):
     summary = {"url": parse_url(baseline["url"]).report_url}
     for role, result in (("baseline", baseline), ("current", current)):
         summary[role] = {
@@ -633,6 +872,16 @@ def save_bundle(path, report, baseline, current):
         if "duration_ms" in result:
             summary[role]["duration_ms"] = result["duration_ms"]
             summary[role]["stage_ms"] = {stage: result[stage].get("duration_ms") for stage in STAGES}
+    timings = timing_changes(baseline, current)
+    if timings:
+        summary["timing_changes"] = timings
+    if current.get("follow_up"):
+        summary["follow_up"] = current["follow_up"]
+    if incident_follow_up:
+        summary["incident_follow_up"] = incident_follow_up
+    advice = recommendations(current) if advice is None else advice
+    if advice:
+        summary["recommendations"] = advice
     with NamedTemporaryFile(dir=path.parent, prefix=".webdiag-", suffix=".zip", delete=False) as handle:
         temporary = Path(handle.name)
     try:
@@ -656,6 +905,10 @@ def main(argv=None):
     probe.add_argument("--label", required=True)
     probe.add_argument("--context", action="store_true")
     probe.add_argument("--connect-ip", help="URL의 호스트명을 유지하고 지정한 IP에 연결")
+    add_timeout_option(probe)
+    probe.add_argument("--expect-status", type=int, action="append", help="정상 HTTP 상태 코드. 반복 지정 가능")
+    webdiag_runs.add_latency_option(probe)
+    probe.add_argument("--follow-up", action="store_true", help="검사 실패 시 DNS·TCP 확인 및 같은 주소의 웹 재검사 실행")
     probe.add_argument("--save", required=True, type=Path)
     compare = commands.add_parser("compare", help="같은 URL의 두 검사 결과를 TXT에 저장")
     compare.add_argument("baseline", type=Path)
@@ -667,25 +920,44 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "check":
-            result = check(args.url, args.label, include_context=args.context, connect_ip=args.connect_ip)
+            expected = webdiag_runs.expected_http_codes(args.expect_status)
+            limits = webdiag_runs.parse_latency_limits(args.max_latency)
+            result = check(args.url, args.label, timeout=args.timeout, include_context=args.context, connect_ip=args.connect_ip)
+            if args.follow_up:
+                observed = webdiag_runs.run_follow_up(result, args.timeout, expected, limits)
+                if observed["dns"] or observed["tcp"]:
+                    result["follow_up"] = observed
+            advice = recommendations(result, webdiag_runs.assessment(result, expected, limits))
+            if expected or limits:
+                result["assessment_policy"] = {"expected_http": expected, "latency_limits_ms": limits}
+            if advice:
+                result["recommendations"] = advice
             save_json(args.save, result)
             summary = " | ".join(stage_text(result, stage) for stage in STAGES)
             print(f"{summary}\n저장  {args.save}")
+            if result.get("follow_up"):
+                print("후속 확인 관측\n" + "\n".join(follow_up_lines(result["follow_up"])))
+            if advice:
+                print("관측 근거와 조치 제안\n" + "\n".join(recommendation_lines(advice)))
         elif args.command == "compare":
             inputs = {args.baseline.resolve(), args.current.resolve()}
             report_path = args.report.resolve()
             if report_path in inputs or (args.bundle and args.bundle.resolve() in inputs | {report_path}):
                 raise ValueError("보고서와 ZIP은 입력 JSON 및 서로 다른 경로에 저장하세요.")
             baseline, current = load_result(args.baseline), load_result(args.current)
-            report = make_report(baseline, current)
+            policy = current.get("assessment_policy", {})
+            expected = webdiag_runs.expected_http_codes(policy.get("expected_http"))
+            limits = webdiag_runs.checked_latency_limits(policy.get("latency_limits_ms", {}))
+            advice = recommendations(current, webdiag_runs.assessment(current, expected, limits))
+            report = make_report(baseline, current, advice=advice, expected_http=expected)
             args.report.write_text(report, encoding="utf-8")
             print(f"저장  {args.report}")
             if args.bundle:
-                save_bundle(args.bundle, report, baseline, current)
+                save_bundle(args.bundle, report, baseline, current, advice=advice)
                 print(f"저장  {args.bundle}")
         else:
             return args.run(args)
-    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError) as exc:
         print(f"WebDiag 오류  {exc}", file=sys.stderr)
         return 1
     return 0

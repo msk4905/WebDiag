@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack, closing, contextmanager, redirect_stdout, redirect_stderr
+import csv
 import errno
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -42,6 +43,206 @@ def mock_result(label, ip=BASE_IP, tcp="connected", http=200, url=MOCK_URL):
 
 
 class OfflineTests(unittest.TestCase):
+    def test_address_family_probe_excludes_other_addresses_and_skips_missing_family(self):
+        v4 = (socket.AF_INET, (BASE_IP, 443))
+        v6 = (socket.AF_INET6, ("2001:db8::10", 443, 0, 0))
+        with patch("webdiag.resolve_addresses", side_effect=[[v4, v6], [v4]]), \
+                patch("webdiag.connect_addresses", return_value=([], None)) as connect:
+            failed = webdiag.check(MOCK_URL, "IPv6", address_family="ipv6")
+            missing = webdiag.check(MOCK_URL, "IPv6", address_family="ipv6")
+        connect.assert_called_once_with([v6], 4)
+        self.assertEqual(failed["resolution"]["ips"], ["2001:db8::10"])
+        self.assertEqual(failed["tcp"]["status"], "failed")
+        self.assertEqual(missing["resolution"]["status"], "family_unavailable")
+        self.assertEqual(missing["tcp"]["status"], "skipped")
+        self.assertIsNone(webdiag_runs.condition_row("IPv6", missing)["healthy"])
+
+    def test_address_family_diagnosis_reports_asymmetry_and_carries_it_into_case(self):
+        direct = mock_result("직접 연결")
+        v4 = {**mock_result("IPv4"), "address_family": "ipv4"}
+        v6 = {**mock_result("IPv6", ip="2001:db8::10", tcp="timeout"), "address_family": "ipv6"}
+        for result in (direct, v4, v6):
+            result["resolution"]["host"] = "webdiag.example"
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            root = Path(directory)
+            run, case = root / "diagnosis", root / "case"
+            initial = root / "baseline.json"
+            webdiag.save_json(initial, direct)
+            with patch("webdiag.check", side_effect=[direct, v4, v6]) as check:
+                code = webdiag.main(["diagnose", MOCK_URL, "--address-families", "--output", str(run)])
+            self.assertEqual(code, 0)
+            self.assertEqual([call.kwargs.get("address_family") for call in check.call_args_list], [None, "ipv4", "ipv6"])
+            summary = json.loads((run / "summary.json").read_text(encoding="utf-8"))
+            self.assertIn("IPv6 직접 연결에서만", " ".join(summary["findings"]))
+            self.assertEqual(webdiag.main(["case", "init", MOCK_URL, "--output", str(case)]), 0)
+            self.assertEqual(webdiag.main(["case", "capture", str(case), "baseline", "--from-json", str(initial)]), 0)
+            self.assertEqual(webdiag.main(["case", "attach", str(case), str(run), "--sample", "1"]), 0)
+            with ZipFile(case / "handoff.zip") as archive:
+                diagnosis = json.loads(archive.read("summary.json"))["diagnoses"][0]
+                self.assertEqual([row["address_family"] for row in diagnosis["conditions"]], [None, "ipv4", "ipv6"])
+                self.assertIn("IPv6 직접 연결에서만", " ".join(diagnosis["findings"]))
+                self.assertTrue(all(b"demo-secret" not in archive.read(name) for name in archive.namelist()))
+
+    def test_follow_up_uses_dns_answers_and_records_tcp_failure_without_rewriting_initial_result(self):
+        result = webdiag.new_result(MOCK_URL, "DNS", webdiag.parse_url(MOCK_URL), None)
+        result["resolution"]["status"] = "resolution_error"
+        records = [{"type": "A", "status": "answered", "ips": [BASE_IP], "detail": "demo-secret"},
+                   {"type": "AAAA", "status": "no_address", "ips": []}]
+        with patch("webdiag_runs.query_dns", return_value={"status": "observed", "records": records}) as dns, \
+                patch("webdiag.resolve_addresses", wraps=webdiag.resolve_addresses) as resolve, \
+                patch("webdiag.connect_addresses", return_value=([{"status": "timeout", "code": 10060}], None)):
+            observed = webdiag_runs.run_follow_up(result, 4)
+        dns.assert_called_once_with("webdiag.example")
+        resolve.assert_called_once_with(BASE_IP, 443)
+        self.assertEqual(result["resolution"]["status"], "resolution_error")
+        self.assertEqual(result["tcp"]["status"], "skipped")
+        self.assertNotIn("demo-secret", str(observed))
+        result["follow_up"] = observed
+        advice = webdiag.recommendations(result)
+        self.assertIn("DNS 재조회에서 주소 관측", advice[0]["observation"])
+        self.assertIn("시간 초과", advice[1]["observation"])
+        self.assertIn(f"'{BASE_IP}' -Port 443", advice[1]["command"])
+
+    def test_follow_up_retries_only_failed_addresses_and_respects_budget(self):
+        result = mock_result("연결 실패", tcp="refused")
+        addresses = [BASE_IP, OTHER_IP, "203.0.113.1", "203.0.113.2"]
+        for ip in addresses[1:]:
+            result["tcp"]["attempts"].append({"ip": ip, "port": 443, "status": "refused"})
+        connection = MagicMock()
+
+        def respond(result, target, current, proxy):
+            self.assertEqual(target.host, "webdiag.example")
+            result["tls"].update(status="verified", protocol="TLSv1.3")
+            result["http"].update(status="response", status_code=502)
+            current.close()
+
+        with patch("webdiag_runs.query_dns") as dns, \
+                patch("webdiag.connect_addresses", return_value=([{"status": "connected"}], connection)) as connect, \
+                patch("webdiag.probe_http", side_effect=respond) as web:
+            result["follow_up"] = webdiag_runs.run_follow_up(result, 10)
+        dns.assert_not_called()
+        self.assertEqual([item["ip"] for item in result["follow_up"]["tcp"]], addresses[:3])
+        self.assertEqual(result["follow_up"]["omitted_tcp_endpoints"], 1)
+        self.assertTrue(all(call.args[1] == 3 for call in connect.call_args_list))
+        self.assertEqual(connection.close.call_count, 3)
+        web.assert_called_once()
+        advice = webdiag.recommendations(result)
+        self.assertIn("HTTP 502", advice[0]["observation"])
+        self.assertIn("업스트림", advice[0]["verify"])
+        self.assertFalse(result["follow_up"]["recovery"]["outcome"]["healthy"])
+        self.assertIn("203.0.113.2", advice[1]["observation"])
+
+    def test_watch_runs_one_follow_up_without_inflating_recovery_streak_and_replays_evidence(self):
+        probes = [mock_result("watch", http=code) for code in (200, 502, 502, 502, 200, 200)]
+        observed = {"checked_at": probes[2]["checked_at"], "dns": None, "omitted_tcp_endpoints": 0,
+                    "tcp": [{"ip": BASE_IP, "port": 443, "status": "connected"}],
+                    "recovery": {"ip": BASE_IP, "port": 443, "tls_status": "verified", "http_status": "response",
+                                 "http_status_code": 200, "outcome": {"healthy": True, "stage": None, "reason": "HTTP 200"}}}
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            root = Path(directory)
+            run, rebuilt, case = (root / name for name in ("run", "rebuilt", "case"))
+            with patch("webdiag.check", side_effect=probes) as check, patch("webdiag_runs.sleep"), \
+                    patch("webdiag_runs.run_follow_up", return_value=observed) as follow_up:
+                self.assertEqual(webdiag.main(["watch", MOCK_URL, "--output", str(run), "--count", "6",
+                                               "--recoveries", "2", "--follow-up", "--stop-after-recovery"]), 0)
+                self.assertEqual(check.call_count, 6)
+                self.assertEqual(follow_up.call_count, 1)
+                self.assertIs(follow_up.call_args.args[0], probes[2])
+            with patch("webdiag_runs.run_follow_up") as follow_up:
+                self.assertEqual(webdiag.main(["watch-report", str(run), "--output", str(rebuilt)]), 0)
+                self.assertEqual(webdiag.main(["case", "import-watch", str(run), "--output", str(case)]), 0)
+            follow_up.assert_not_called()
+            for folder in (run, rebuilt):
+                incident = json.loads((folder / "incident-001" / "incident.json").read_text(encoding="utf-8"))
+                self.assertEqual(incident["recovery_confirmed_sample"], 6)
+                self.assertEqual(incident["follow_up"], {"sample": 3, "observation": observed})
+                with ZipFile(folder / "incident-001" / "normal-to-failure.zip") as archive:
+                    summary = json.loads(archive.read("summary.json"))
+                    self.assertEqual(summary["current"]["http_status"], 502)
+                    self.assertEqual(summary["incident_follow_up"]["observation"], observed)
+            with ZipFile(case / "handoff.zip") as archive:
+                follow_ups = json.loads(archive.read("summary.json"))["follow_ups"]
+                self.assertEqual(follow_ups, [{"sample": 3, "observation": observed}])
+                self.assertTrue(all(b"demo-secret" not in archive.read(name) for name in archive.namelist()))
+
+    def test_check_compare_and_case_export_follow_up_evidence(self):
+        baseline = mock_result("정상")
+        current = mock_result("문제", tcp="refused")
+        observed = {"checked_at": current["checked_at"], "dns": None, "omitted_tcp_endpoints": 0,
+                    "tcp": [{"ip": BASE_IP, "port": 443, "status": "connected"}]}
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()) as stdout:
+            root = Path(directory)
+            original, candidate, case = (root / name for name in ("baseline.json", "current.json", "case"))
+            webdiag.save_json(original, baseline)
+            with patch("webdiag.check", return_value=current), patch("webdiag_runs.run_follow_up", return_value=observed) as follow:
+                self.assertEqual(webdiag.main(["check", MOCK_URL, "--label", "문제", "--save", str(candidate), "--follow-up"]), 0)
+            follow.assert_called_once()
+            self.assertIn("후속 TCP 연결 성공", stdout.getvalue())
+            report = root / "comparison.txt"
+            bundle = root / "comparison.zip"
+            self.assertEqual(webdiag.main(["compare", str(original), str(candidate), "--report", str(report),
+                                           "--bundle", str(bundle)]), 0)
+            self.assertEqual(webdiag.main(["case", "init", MOCK_URL, "--output", str(case)]), 0)
+            for phase, path in (("baseline", original), ("incident", candidate)):
+                self.assertEqual(webdiag.main(["case", "capture", str(case), phase, "--from-json", str(path)]), 0)
+            with ZipFile(bundle) as archive:
+                self.assertEqual(json.loads(archive.read("summary.json"))["follow_up"], observed)
+                text = archive.read("handoff.txt").decode("utf-8")
+                self.assertIn("후속 TCP 연결 성공", text)
+                self.assertNotIn("서비스 실행 및 수신 대기", text)
+            with ZipFile(case / "handoff.zip") as archive:
+                follow_ups = json.loads(archive.read("summary.json"))["follow_ups"]
+                self.assertEqual(follow_ups, [{"sample": 2, "observation": observed}])
+                self.assertTrue(all(b"demo-secret" not in archive.read(name) for name in archive.namelist()))
+
+    def test_recommendations_use_observed_dns_names_tcp_endpoints_and_certificate_code(self):
+        target = webdiag.parse_url(MOCK_URL)
+        proxy = webdiag.new_result(MOCK_URL, "프록시", target, None)
+        proxy["proxy"] = {"endpoint": "http://proxy.example:3128/"}
+        proxy["resolution"]["status"] = "resolution_error"
+        advice = webdiag.recommendations(proxy)
+        self.assertEqual(advice[0]["command"], "Resolve-DnsName -Name 'proxy.example' -DnsOnly")
+        result = mock_result("문제", tcp="refused")
+        result["tcp"]["attempts"].append({"ip": OTHER_IP, "port": 443, "status": "timeout"})
+        advice = webdiag.recommendations(result)
+        self.assertEqual([item["stage"] for item in advice], ["tcp", "tcp"])
+        self.assertIn("연결 거부", advice[0]["observation"])
+        self.assertIn(f"'{BASE_IP}' -Port 443", advice[0]["command"])
+        self.assertIn(f"'{OTHER_IP}' -Port 443", advice[1]["command"])
+        tls = mock_result("인증서")
+        tls["tls"].update(status="certificate_error", verify_code=20, verify_message="demo-secret")
+        tls["http"] = {"status": "skipped"}
+        advice = webdiag.recommendations(tls)
+        self.assertEqual((advice[0]["stage"], advice[0]["command"]), ("tls", "Get-Date"))
+        self.assertIn("코드 20", advice[0]["observation"])
+        self.assertNotIn("demo-secret", str(advice))
+
+    def test_check_and_compare_preserve_custom_http_policy(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()) as stdout:
+            root = Path(directory)
+            current = root / "current.json"
+            with patch("webdiag.check", return_value=mock_result("인증", http=401)):
+                self.assertEqual(webdiag.main(["check", MOCK_URL, "--label", "인증", "--expect-status", "401",
+                                               "--save", str(current)]), 0)
+            self.assertNotIn("조치 제안", stdout.getvalue())
+            self.assertEqual(webdiag.load_result(current)["assessment_policy"]["expected_http"], [401])
+            report, bundle = root / "handoff.txt", root / "handoff.zip"
+            self.assertEqual(webdiag.main(["compare", str(current), str(current), "--report", str(report),
+                                           "--bundle", str(bundle)]), 0)
+            with ZipFile(bundle) as archive:
+                self.assertNotIn("recommendations", json.loads(archive.read("summary.json")))
+
+    def test_check_reports_http_remediation_without_running_it(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()) as stdout:
+            output = Path(directory) / "failed.json"
+            with patch("webdiag.check", return_value=mock_result("장애", http=502)), patch("webdiag.subprocess.run") as shell:
+                self.assertEqual(webdiag.main(["check", MOCK_URL, "--label", "장애", "--save", str(output)]), 0)
+            shell.assert_not_called()
+            advice = webdiag.load_result(output)["recommendations"]
+            self.assertEqual(advice[0]["stage"], "http")
+            self.assertIn("업스트림", advice[0]["action"])
+            self.assertNotIn("demo-secret", stdout.getvalue())
+
     def test_resolution_failure_skips_later_https_stages(self):
         with patch("webdiag.resolve_addresses", side_effect=socket.gaierror(11001, "mock name error")), \
                 patch("webdiag.connect_addresses") as connect:
@@ -359,6 +560,127 @@ class OfflineTests(unittest.TestCase):
                     self.assertNotIn(b"demo-secret", archive.read("summary.json"))
             self.assertNotIn("demo-secret", (output / "index.html").read_text(encoding="utf-8"))
             self.assertEqual(len((output / "samples.jsonl").read_text(encoding="utf-8").splitlines()), 7)
+            # A v1.0.0 run has the summary and sample log but no watch.json.
+            (output / "watch.json").unlink()
+            rebuilt = Path(directory) / "rebuilt"
+            with patch("webdiag_runs.webdiag.check") as probe, redirect_stdout(StringIO()):
+                status = webdiag.main(["watch-report", str(output), "--output", str(rebuilt)])
+            probe.assert_not_called()
+            self.assertEqual(status, 0)
+            replay = json.loads((rebuilt / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(replay["status"], "reconstructed")
+            self.assertEqual(replay["incidents"], summary["incidents"])
+            self.assertFalse(replay["discarded_incomplete_sample"])
+            for filename in ("normal-to-failure.zip", "failure-to-recovery.zip"):
+                with ZipFile(rebuilt / "incident-001" / filename) as archive:
+                    self.assertNotIn(b"demo-secret", archive.read("summary.json"))
+
+    def test_watch_report_recovers_open_incident_after_incomplete_log_write(self):
+        probes = [mock_result("검사", http=code) for code in (418, 200, 200)]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            rebuilt = Path(directory) / "rebuilt"
+            with patch("webdiag_runs.webdiag.check", side_effect=[*probes, OSError("검사 중단")]), \
+                    patch("webdiag_runs.sleep"), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                status = webdiag.main(["watch", MOCK_URL, "--output", str(output), "--expect-status", "418"])
+            self.assertEqual(status, 1)
+            self.assertFalse((output / "summary.json").exists())
+            settings = (output / "watch.json").read_bytes()
+            self.assertNotIn(b"demo-secret", settings)
+            log = output / "samples.jsonl"
+            with log.open("ab") as stream:
+                stream.write(b'{"sample": "\xea\xb0')
+            original = log.read_bytes()
+            with patch("webdiag_runs.webdiag.check") as probe, redirect_stdout(StringIO()):
+                status = webdiag.main(["watch-report", str(output), "--output", str(rebuilt)])
+            probe.assert_not_called()
+            self.assertEqual(status, 0)
+            summary = json.loads((rebuilt / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["sample_count"], 3)
+            self.assertEqual(summary["expected_http"], [418])
+            self.assertTrue(summary["discarded_incomplete_sample"])
+            self.assertEqual(summary["incidents"][0]["last_normal_sample"], 1)
+            self.assertEqual(summary["incidents"][0]["confirmed_sample"], 3)
+            self.assertIsNone(summary["incidents"][0]["recovered_at"])
+            self.assertTrue((rebuilt / "incident-001" / "normal-to-failure.zip").is_file())
+            self.assertNotIn("demo-secret", (rebuilt / "index.html").read_text(encoding="utf-8"))
+            self.assertEqual(log.read_bytes(), original)
+            self.assertEqual((output / "watch.json").read_bytes(), settings)
+
+    def test_watch_report_rejects_corrupted_or_mixed_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            rebuilt = Path(directory) / "rebuilt"
+            with patch("webdiag_runs.webdiag.check", return_value=mock_result("검사")), redirect_stdout(StringIO()):
+                self.assertEqual(webdiag.main(["watch", MOCK_URL, "--output", str(output), "--count", "1"]), 0)
+            log = output / "samples.jsonl"
+            original = log.read_bytes()
+            mixed = json.loads(original)
+            mixed["sample"]["number"] = 2
+            mixed["probe"]["url"] = MOCK_URL.replace("demo-secret", "different-query")
+            for suffix in (b'{"sample":\n', json.dumps(mixed).encode("utf-8") + b"\n"):
+                with self.subTest(suffix=suffix[:14]):
+                    log.write_bytes(original + suffix)
+                    with redirect_stderr(StringIO()) as errors:
+                        status = webdiag.main(["watch-report", str(output), "--output", str(rebuilt)])
+                    self.assertEqual(status, 1)
+                    self.assertIn("samples.jsonl 2행", errors.getvalue())
+                    self.assertFalse(rebuilt.exists())
+
+    def test_pinned_watch_imports_selected_incident_with_original_sample_numbers(self):
+        probes = [mock_result("고정 IP", http=code) for code in (401, 502, 502, 401, 503, 503, 401)]
+        for number, result in enumerate(probes, 1):
+            result["connect_ip"] = BASE_IP
+            dns = "192.0.2.53" if number <= 4 else "192.0.2.54"
+            result["context"] = {"status": "collected", "interfaces": [{"name": "이더넷", "configured_dns_servers": [dns]}]}
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            root = Path(directory)
+            output, case, rebuilt = root / "run", root / "case", root / "rebuilt"
+            with patch("webdiag.check", side_effect=probes) as check, patch("webdiag_runs.sleep"):
+                self.assertEqual(webdiag.main(["watch", MOCK_URL, "--output", str(output), "--count", "7",
+                                               "--expect-status", "401", "--connect-ip", BASE_IP, "--context"]), 0)
+            self.assertTrue(all(call.kwargs == {"timeout": 4, "connect_ip": BASE_IP, "include_context": True}
+                                for call in check.call_args_list))
+            log = output / "samples.jsonl"
+            original = log.read_bytes()
+            with patch("webdiag.check") as check:
+                self.assertEqual(webdiag.main(["watch-report", str(output), "--output", str(rebuilt)]), 0)
+                self.assertEqual(webdiag.main(["case", "import-watch", str(output), "--output", str(case),
+                                               "--incident", "2"]), 0)
+            check.assert_not_called()
+            self.assertEqual(log.read_bytes(), original)
+            config = json.loads((case / "case.json").read_text(encoding="utf-8"))
+            self.assertEqual((config["url"], config["connect_ip"], config["expected_http"]), (MOCK_URL, BASE_IP, [401]))
+            with ZipFile(case / "handoff.zip") as archive:
+                summary = json.loads(archive.read("summary.json"))
+                self.assertEqual([row["number"] for row in summary["samples"]], [4, 5, 6, 7])
+                self.assertEqual(summary["watch_incident"]["confirmed_sample"], 6)
+                self.assertIn("설정된 DNS 서버", summary["context_changes"]["기준 → 장애 시점"][0])
+                self.assertTrue(all(b"demo-secret" not in archive.read(name) for name in archive.namelist()))
+                self.assertIn("반복 검사 장애 #2", archive.read("handoff.txt").decode("utf-8"))
+
+    def test_watch_import_accepts_incident_without_baseline_and_can_add_recovery(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            root = Path(directory)
+            output, case = root / "run", root / "case"
+            with patch("webdiag.check", return_value=mock_result("검사", http=503)), patch("webdiag_runs.sleep"):
+                self.assertEqual(webdiag.main(["watch", MOCK_URL, "--output", str(output), "--count", "2"]), 0)
+            args = ["case", "import-watch", str(output), "--output", str(case)]
+            with redirect_stderr(StringIO()):
+                self.assertEqual(webdiag.main([*args, "--incident", "2"]), 1)
+                self.assertFalse(case.exists())
+                self.assertEqual(webdiag.main(args), 0)
+                self.assertEqual(webdiag.main(args), 1)
+            summary_file = case / "summary.json"
+            summary = json.loads(summary_file.read_text(encoding="utf-8"))
+            self.assertIn("복구 검사 대기", summary["status"])
+            self.assertIsNone(summary["watch_incident"]["last_normal_sample"])
+            recovery = root / "recovery.json"
+            webdiag.save_json(recovery, mock_result("복구"))
+            self.assertEqual(webdiag.main(["case", "capture", str(case), "recovery", "--from-json", str(recovery)]), 0)
+            summary = json.loads(summary_file.read_text(encoding="utf-8"))
+            self.assertIn("정상 기준 표본 없음", summary["status"])
+            self.assertTrue(summary["samples"][-1]["healthy"])
 
     def test_watch_preserves_open_incident_when_stopped(self):
         failure = mock_result("검사", http=503)
@@ -377,6 +699,98 @@ class OfflineTests(unittest.TestCase):
     def test_watch_can_expect_a_specific_http_code(self):
         self.assertTrue(webdiag_runs.assessment(mock_result("검사", http=401), [401])["healthy"])
         self.assertFalse(webdiag_runs.assessment(mock_result("검사", http=200), [401])["healthy"])
+
+    def test_latency_limits_distinguish_slow_unmeasured_and_failed_http(self):
+        result = mock_result("검사")
+        result["http"]["duration_ms"] = 300
+        result["tcp"]["duration_ms"] = 10
+        result["duration_ms"] = 320
+        self.assertTrue(webdiag_runs.assessment(result, limits={"http": 300, "total": 320, "proxy": 1})["healthy"])
+        slow = webdiag_runs.assessment(result, limits={"http": 100, "tcp": 5, "total": 200})
+        self.assertEqual((slow["stage"], slow["latency"]), ("tcp", {"observed_ms": 10, "limit_ms": 5}))
+        missing = webdiag_runs.assessment(result, limits={"tls": 50})
+        self.assertIsNone(missing["latency"]["observed_ms"])
+        result["http"]["status_code"] = 502
+        self.assertEqual(webdiag_runs.assessment(result, limits={"http": 100})["reason"], "HTTP 502")
+
+    def test_watch_latency_flap_recovery_csv_and_case_use_same_rules(self):
+        probes = [mock_result("검사") for _ in range(7)]
+        for result, elapsed in zip(probes, (50, 310, 320, 90, 330, 100, 110)):
+            result["http"]["duration_ms"] = elapsed
+            result["resolution"]["host"] = "webdiag.example"
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            root = Path(directory)
+            source, rebuilt, case = (root / name for name in ("watch", "rebuilt", "case"))
+            args = ["watch", MOCK_URL, "--output", str(source), "--max-latency", "http=200",
+                    "--recoveries", "2", "--stop-after-recovery", "--timeout", "2.5"]
+            with patch("webdiag.check", side_effect=probes) as probe, patch("webdiag_runs.sleep"):
+                self.assertEqual(webdiag.main(args), 0)
+            self.assertEqual(probe.call_count, 7)
+            self.assertEqual(probe.call_args.kwargs["timeout"], 2.5)
+            log = source / "summary.json"
+            summary = json.loads(log.read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "recovered")
+            self.assertEqual(len(summary["incidents"]), 1)
+            incident = summary["incidents"][0]
+            self.assertEqual((incident["failure_count"], incident["failed_samples_total"]), (2, 3))
+            self.assertEqual((incident["recovery_sample"], incident["recovery_confirmed_sample"]), (6, 7))
+            self.assertIn("지연", incident["recommendations"][0]["observation"])
+            with ZipFile(source / "incident-001" / "normal-to-failure.zip") as bundle:
+                self.assertEqual(json.loads(bundle.read("summary.json"))["recommendations"], incident["recommendations"])
+            self.assertEqual(webdiag.main(["watch-report", str(source), "--output", str(rebuilt)]), 0)
+            replay = json.loads((rebuilt / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(replay["incidents"], summary["incidents"])
+            csv_path = rebuilt / "samples.csv"
+            self.assertEqual(csv_path.read_bytes(), (source / "samples.csv").read_bytes())
+            self.assertNotIn(b"demo-secret", csv_path.read_bytes())
+            with csv_path.open(encoding="utf-8-sig", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(rows[1]["latency_observed_ms"], "310")
+            self.assertEqual(webdiag.main(["case", "import-watch", str(source), "--output", str(case)]), 0)
+            pinned = {**probes[-1], "connect_ip": BASE_IP}
+            with patch("webdiag.check", side_effect=[probes[1], pinned]) as check:
+                self.assertEqual(webdiag.main(["case", "diagnose", str(case), "--connect-ip", BASE_IP]), 0)
+            self.assertEqual(check.call_args.kwargs["timeout"], 2.5)
+            with ZipFile(case / "handoff.zip") as bundle:
+                report = json.loads(bundle.read("summary.json"))
+                self.assertIn("HTTP·지연 기준 충족", report["status"])
+                self.assertEqual(report["latency_limits_ms"], {"http": 200})
+                self.assertEqual([row["number"] for row in report["samples"]], [1, 2, 3, 6, 7])
+                self.assertEqual(report["comparisons"]["기준 → 장애 시점"]["first_difference"], "http")
+                self.assertIn("지연", report["comparisons"]["기준 → 장애 시점"]["after"])
+                self.assertEqual(report["comparisons"]["기준 → 장애 시점"]["timing_changes"]["http"]["delta_ms"], 260)
+                self.assertEqual([row["healthy"] for row in report["diagnoses"][0]["conditions"]], [False, True])
+                self.assertEqual(report["recommendations"][0]["sample"], 2)
+                self.assertEqual(report["diagnoses"][0]["conditions"][0]["recommendations"][0]["stage"], "http")
+
+    def test_compare_reports_timing_deltas_without_treating_unmeasured_as_zero(self):
+        baseline, current = mock_result("정상"), mock_result("지연")
+        baseline["http"]["duration_ms"], current["http"]["duration_ms"] = 0, 290.5
+        baseline["duration_ms"], current["duration_ms"] = 20, 312.875
+        baseline["tls"]["duration_ms"] = 14
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            root = Path(directory)
+            before, after, text, bundle = (root / name for name in ("before.json", "after.json", "report.txt", "report.zip"))
+            webdiag.save_json(before, baseline)
+            webdiag.save_json(after, current)
+            self.assertEqual(webdiag.main(["compare", str(before), str(after), "--report", str(text), "--bundle", str(bundle)]), 0)
+            self.assertIn("HTTP  0 → 290.5  (+290.5)", text.read_text(encoding="utf-8"))
+            with ZipFile(bundle) as archive:
+                changes = json.loads(archive.read("summary.json"))["timing_changes"]
+            self.assertEqual(changes["total"]["delta_ms"], 292.875)
+            self.assertIsNone(changes["tls"]["after_ms"])
+            self.assertIsNone(changes["tls"]["delta_ms"])
+
+    def test_watch_stops_after_confirmed_failure(self):
+        failure = mock_result("장애", http=502)
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            output = Path(directory) / "watch"
+            with patch("webdiag.check", return_value=failure) as check, patch("webdiag_runs.sleep"):
+                self.assertEqual(webdiag.main(["watch", MOCK_URL, "--output", str(output), "--stop-after-failure"]), 0)
+            self.assertEqual(check.call_count, 2)
+            summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "failed")
+            self.assertIsNone(summary["incidents"][0]["recovery_confirmed_sample"])
 
     def test_diagnose_writes_conditions_without_query_in_shared_reports(self):
         direct, pinned, proxy = (mock_result("검사", http=code) for code in (502, 200, 200))
@@ -401,6 +815,26 @@ class OfflineTests(unittest.TestCase):
             for filename in ("index.html", "summary.json"):
                 self.assertNotIn("demo-secret", (output / filename).read_text(encoding="utf-8"))
             self.assertIn("demo-secret", (output / "direct.json").read_text(encoding="utf-8"))
+
+    def test_diagnose_respects_custom_http_status(self):
+        direct = mock_result("직접 연결", http=401)
+        pinned = mock_result("IP 지정", http=200)
+        direct["resolution"]["host"] = pinned["resolution"]["host"] = "webdiag.example"
+        pinned["connect_ip"] = BASE_IP
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            root = Path(directory)
+            output = root / "diagnose"
+            args = ["diagnose", MOCK_URL, "--connect-ip", BASE_IP, "--output", str(output)]
+            with patch("webdiag.check", side_effect=[direct, pinned]) as probe:
+                with redirect_stderr(StringIO()):
+                    self.assertEqual(webdiag.main([*args, "--expect-status", "99"]), 1)
+                probe.assert_not_called()
+                self.assertFalse(output.exists())
+                self.assertEqual(webdiag.main([*args, "--expect-status", "401"]), 0)
+            summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["expected_http"], [401])
+            self.assertEqual([row["healthy"] for row in summary["conditions"]], [True, False])
+            self.assertIn("정상 HTTP 기준 401", (output / "index.html").read_text(encoding="utf-8"))
 
     def test_advanced_gateway_accepts_timeout_and_refusal_during_backend_stop(self):
         healthy = {"upstream_http": 200}
